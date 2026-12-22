@@ -1,0 +1,17 @@
+{
+  "name": "obsidian-tasks-dashboard",
+  "version": "1.0.0",
+  "description": "Tasks Dashboard plugin for Obsidian",
+  "main": "main.js",
+  "scripts": {
+    "check": "node --check main.js"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "tasks",
+    "kanban",
+    "calendar"
+  ],
+  "license": "MIT"
+}

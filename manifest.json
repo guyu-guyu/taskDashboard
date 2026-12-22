@@ -1,0 +1,10 @@
+{
+  "id": "tasks-dashboard",
+  "name": "Tasks Dashboard",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "A feature-rich task dashboard built on the Tasks plugin: list / calendar / timeline views, custom task lists with Tasks queries, project filters, drag & drop rescheduling and quick editing.",
+  "author": "guyu-guyu",
+  "authorUrl": "https://github.com/guyu-guyu",
+  "isDesktopOnly": false
+}
