@@ -13,6 +13,10 @@ obsidianTaskDashboard/
 ├── package.json       # 元数据（无构建依赖）
 ├── LICENSE            # MIT
 ├── README.md          # 用户文档
+├── scripts/
+│   └── validate-release.mjs # 发版校验（版本号、产物、语法、发布默认值）
+├── .github/workflows/
+│   └── release.yml    # tag push 后自动校验并创建 GitHub Release
 ├── docs/
 │   └── DEVELOPMENT.md # 本文件
 └── .gitignore         # 忽略 data.json（个人配置不入库）
@@ -64,18 +68,20 @@ obsidianTaskDashboard/
 ## 发布清单（发版步骤）
 
 1. 更新 `manifest.json` 与 `package.json` 中的 `version`
-2. 在 `versions.json` 中追加 `"<新版本>": { "minAppVersion": "1.5.0" }`
+2. 在 `versions.json` 中追加 `"<新版本>": "<minAppVersion>"`，值必须与
+   `manifest.json` 的 `minAppVersion` 一致
 3. 更新 README（新功能 / 截图 / 更新说明）
-4. `node --check main.js` 确认语法
+4. 本地执行 `npm run build`，确认版本号、语法和发布默认值校验通过
 5. 确认发布版默认值已中性化：`rg 'Z-归档|收集箱' main.js` 应无结果；
    同时确认设置页只有「任务范围（说明）」和「任务 Inbox 文件」两项
-6. 提交 Git 并打 tag：`git tag -a <版本号> -m "..." && git push --tags`
-7. 创建 GitHub Release，附件必须包含：`main.js`、`manifest.json`、`styles.css`
-   （可选打包 zip；文件名保持原样，不要加路径前缀）
-8. 确认 GitHub 仓库名与 `manifest.json` 中的 `id` 一致（当前为 `tasks-dashboard`），
-   不一致时优先改仓库名
-9. 提交 PR 到 [obsidian-releases](https://github.com/obsidianmd/obsidian-releases)：
-   在 `community-plugins.json` 中按字母序添加插件 id
+6. 提交 Git 并推送版本 tag（不要带 `v` 前缀，且必须与 `manifest.json` 的
+   `version` 完全一致）：`git tag -a 1.0.0 -m "1.0.0" && git push origin 1.0.0`
+7. 等待 GitHub Actions `Release Obsidian plugin` 完成。流水线会校验产物，
+   并创建 GitHub Release，附件为根目录下的 `main.js`、`manifest.json`、`styles.css`
+8. 如需修改 Release 说明，到 GitHub Releases 页面编辑即可
+9. 首次上架到 [Obsidian Community](https://community.obsidian.md)：登录并绑定
+   GitHub 后添加本仓库。目录读取默认分支 HEAD 的 `manifest.json`，安装时从
+   与 `version` 同名的 GitHub Release 下载上述三个附件
 10. 等待审核；常见反馈点：需要英文说明、需要处理插件错误时的健壮性、
     依赖其他插件 API 的风险说明（README 已包含）
 
