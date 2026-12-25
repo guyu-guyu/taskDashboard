@@ -471,6 +471,63 @@
   overflow-x: hidden;
 }
 
+/* 原生 Base 项目看板 */
+.tasks-dashboard .td-detail-pane.is-project-board {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+.tasks-dashboard .td-project-board {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tasks-dashboard .td-project-board > p {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tasks-dashboard .td-project-board .bases-embed,
+.tasks-dashboard .td-project-board .block-language-base {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
+.tasks-dashboard .td-project-board .bases-embed .bases-header,
+.tasks-dashboard .td-project-board .block-language-base .bases-header {
+  flex-shrink: 0;
+}
+
+.tasks-dashboard .td-project-board .bases-embed .bases-view,
+.tasks-dashboard .td-project-board .block-language-base .bases-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 0;
+}
+
+.tasks-dashboard .td-project-board .markdown-embed-title,
+.tasks-dashboard .td-project-board .embed-title {
+  display: none;
+}
+
 .tasks-dashboard .td-detail-pane.is-grouped .td-detail-group {
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
@@ -531,7 +588,7 @@
 
 /* 项目分段 */
 .tasks-dashboard .td-section {
-  margin-top: 4px;
+  margin-top: -4px;
 }
 
 .tasks-dashboard .td-section-header {
@@ -578,6 +635,79 @@
 .tasks-dashboard .td-project-filter-btn svg {
   width: 14px;
   height: 14px;
+}
+
+/* 项目看板入口 */
+.tasks-dashboard .td-project-board-entry {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 2px;
+  margin-bottom: 0;
+  padding: 0 2px;
+  border-radius: var(--radius-s, 6px);
+}
+
+.tasks-dashboard .td-project-board-entry-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border: none;
+  border-radius: var(--radius-s, 6px);
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 0.86em;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.tasks-dashboard .td-project-board-entry-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.tasks-dashboard .td-project-board-entry-btn.is-active {
+  background: var(--background-modifier-hover);
+  color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.tasks-dashboard .td-project-board-entry-btn.is-active .td-scope-icon {
+  color: var(--interactive-accent);
+}
+
+.tasks-dashboard .td-project-board-entry-btn .td-scope-label {
+  font-size: 1em;
+}
+
+.tasks-dashboard .td-project-board-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-s, 6px);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.tasks-dashboard .td-project-board-open:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.tasks-dashboard .td-project-board-open svg {
+  width: 15px;
+  height: 15px;
 }
 
 /* 自定义清单 */
@@ -967,6 +1097,15 @@
 
 .tasks-dashboard .td-task:hover {
   background: var(--background-modifier-hover);
+}
+
+.tasks-dashboard .td-task.is-selected {
+  background: var(--background-modifier-hover);
+  box-shadow: inset 3px 0 0 var(--interactive-accent);
+}
+
+.tasks-dashboard .td-task.is-selected .td-desc {
+  color: var(--text-normal);
 }
 
 .tasks-dashboard .td-task.is-dragging {

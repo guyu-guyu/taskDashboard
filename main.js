@@ -4,9 +4,14 @@ const {
   PluginSettingTab,
   Setting,
   Notice,
+  Menu,
   setIcon,
   addIcon,
   TFile,
+  MarkdownRenderer,
+  MarkdownRenderChild,
+  parseYaml,
+  stringifyYaml,
 } = require("obsidian");
 
 const VIEW_TYPE = "tasks-dashboard-view";
@@ -20,6 +25,7 @@ const CUSTOM_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10
 </svg>`;
 
 const DEFAULT_INBOX = "";
+const DEFAULT_PROJECT_BOARD_BASE = "项目看板.base";
 
 const PRIORITY_LABELS = {
   "0": "🔺 最高",
@@ -1201,6 +1207,11 @@ class TasksDashboardView extends ItemView {
     this.ctxMenu = null;
     this.ctxCleanup = null;
     this.ctxMenuSeq = 0;
+    this.selectedTaskKeys = new Set();
+    this.selectionAnchorKey = null;
+    this.taskByKey = new Map();
+    this.projectBoardOpen = false;
+    this.projectBoardChild = null;
     this.addBtn = null;
     this.addPopover = null;
     this.filterPanel = null;
@@ -1376,6 +1387,7 @@ class TasksDashboardView extends ItemView {
       this.viewMode,
       (value) => {
         this.viewMode = value;
+        this.clearTaskSelection();
         this.updateToolbarMode();
         this.persistViewOptions();
         this.renderBody();
@@ -1642,6 +1654,7 @@ class TasksDashboardView extends ItemView {
 
   async onClose() {
     this.closeContextMenu();
+    this.destroyProjectBoard();
     if (this.activeTimelineDragCleanup) {
       this.activeTimelineDragCleanup();
     }
@@ -1676,6 +1689,7 @@ class TasksDashboardView extends ItemView {
       return;
     }
     const body = this.bodyEl;
+    this.destroyProjectBoard();
     body.empty();
 
     let allTasks;
@@ -1764,9 +1778,18 @@ class TasksDashboardView extends ItemView {
 
     this.renderCustomListsSection(filePane, customLists, customListTaskMap);
 
+    this.renderProjectBoardEntry(filePane);
+
     this.renderProjectSection(filePane, projectPaths, groups);
 
+    this.taskByKey = new Map();
     const detailPane = columns.createDiv({ cls: "td-detail-pane" });
+    if (this.projectBoardOpen) {
+      detailPane.addClass("is-project-board");
+      this.renderProjectBoard(detailPane);
+      this.pruneTaskSelection();
+      return;
+    }
     if (this.viewMode === "timeline") {
       detailPane.addClass("is-timeline");
     }
@@ -1826,6 +1849,7 @@ class TasksDashboardView extends ItemView {
         emptyText,
       });
     }
+    this.pruneTaskSelection();
   }
 
   renderScopeItem(parent, scope, label, iconName, count) {
@@ -1835,6 +1859,8 @@ class TasksDashboardView extends ItemView {
     item.addEventListener("click", () => {
       this.scope = scope;
       if (scope !== "file") this.selectedPath = null;
+      this.projectBoardOpen = false;
+      this.clearTaskSelection();
       this.applyViewSettings();
       this.renderBody();
     });
@@ -1859,6 +1885,8 @@ class TasksDashboardView extends ItemView {
       item.addEventListener("click", () => {
         this.scope = scope;
         this.selectedPath = null;
+        this.projectBoardOpen = false;
+        this.clearTaskSelection();
         this.applyViewSettings();
         this.renderBody();
       });
@@ -1914,6 +1942,59 @@ class TasksDashboardView extends ItemView {
     this.listPopover.open();
   }
 
+  renderProjectBoardEntry(parent) {
+    const wrap = parent.createDiv({ cls: "td-project-board-entry" });
+    const btn = wrap.createEl("button", {
+      cls:
+        "td-project-board-entry-btn" +
+        (this.projectBoardOpen ? " is-active" : ""),
+      attr: {
+        type: "button",
+        "aria-pressed": this.projectBoardOpen ? "true" : "false",
+        title: this.projectBoardOpen
+          ? "返回任务列表"
+          : "在任务列表区域打开原生 Base 项目看板",
+      },
+    });
+    const icon = btn.createSpan({ cls: "td-scope-icon" });
+    setIcon(icon, "kanban");
+    btn.createSpan({ cls: "td-scope-label", text: "项目看板" });
+    btn.addEventListener("click", () => this.toggleProjectBoard());
+
+    const openBtn = wrap.createEl("button", {
+      cls: "td-project-board-open",
+      attr: {
+        type: "button",
+        "aria-label": "打开 Base 文件",
+        title: "打开 Base 文件",
+      },
+    });
+    setIcon(openBtn, "external-link");
+    openBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.openProjectBoardBaseFile();
+    });
+  }
+
+  async openProjectBoardBaseFile() {
+    try {
+      await this.plugin.syncProjectBoardBase(true);
+    } catch (err) {
+      new Notice(
+        `同步项目看板 Base 失败：${
+          err && err.message ? err.message : String(err)
+        }`
+      );
+    }
+    const basePath = this.plugin.getProjectBoardBasePath();
+    const file = this.app.vault.getAbstractFileByPath(basePath);
+    if (!(file instanceof TFile)) {
+      new Notice(`未找到项目看板 Base 文件：${basePath}`);
+      return;
+    }
+    await this.app.workspace.getLeaf(false).openFile(file, { active: true });
+  }
+
   renderProjectSection(parent, projectPaths, groups) {
     const section = parent.createDiv({
       cls: "td-section" + (this.projectCollapsed ? "" : " is-open"),
@@ -1967,6 +2048,8 @@ class TasksDashboardView extends ItemView {
     item.addEventListener("click", () => {
       this.scope = "file";
       this.selectedPath = path;
+      this.projectBoardOpen = false;
+      this.clearTaskSelection();
       this.applyViewSettings();
       this.renderBody();
     });
@@ -3274,15 +3357,19 @@ class TasksDashboardView extends ItemView {
 
   renderTask(parent, task, today, showFile, hasChildren, collapsed) {
     const statusSymbol = task.status ? task.status.symbol : " ";
+    const taskKey = getTaskKey(task);
+    this.taskByKey.set(taskKey, task);
     const row = parent.createEl("li", {
       cls:
         "td-task task-list-item" +
         (task.status && task.status.type === "DONE"
           ? " is-done"
-          : ""),
+          : "") +
+        (this.selectedTaskKeys.has(taskKey) ? " is-selected" : ""),
       attr: {
         "data-task": statusSymbol,
         "data-priority": task.priority || "3",
+        "data-task-key": taskKey,
       },
     });
     let toggleEl = null;
@@ -3302,6 +3389,20 @@ class TasksDashboardView extends ItemView {
     row.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      if (this.selectedTaskKeys.has(taskKey) && this.selectedTaskKeys.size > 1) {
+        const selectedTasks = this.getRenderedTaskOrder()
+          .filter((key) => this.selectedTaskKeys.has(key))
+          .map((key) => this.taskByKey.get(key))
+          .filter(Boolean);
+        if (selectedTasks.length > 1) {
+          this.openContextMenu(selectedTasks, ev);
+          return;
+        }
+      }
+      if (this.selectedTaskKeys.size) {
+        this.clearTaskSelection();
+        this.applyTaskSelectionToDom();
+      }
       this.openContextMenu(task, ev);
     });
     row.addEventListener("dragstart", (ev) => {
@@ -3393,10 +3494,24 @@ class TasksDashboardView extends ItemView {
       cls: "td-task-main",
       attr: {
         title:
-          "点击跳转到该任务；右键编辑状态 / 优先级 / 日期；拖拽到左侧文件移动；拖到任务行中间成为子任务，拖到任务行上下边缘成为同级任务",
+          "点击选中并跳转到该任务；按住 Ctrl/Cmd 或 Shift 点击其他任务开始多选（Ctrl/Cmd 切换选择，Shift 范围选择），多选时右键批量编辑状态 / 优先级 / 日期；拖拽到左侧文件移动；拖到任务行中间成为子任务，拖到任务行上下边缘成为同级任务",
       },
     });
-    main.addEventListener("click", () => {
+    main.addEventListener("mousedown", (ev) => {
+      if (ev.shiftKey || ev.ctrlKey || ev.metaKey) {
+        ev.preventDefault();
+      }
+    });
+    main.addEventListener("click", (ev) => {
+      const multi = ev.ctrlKey || ev.metaKey;
+      if (ev.shiftKey) {
+        this.selectTaskRange(taskKey, multi);
+      } else if (multi) {
+        this.toggleTaskSelection(taskKey);
+      } else {
+        this.selectSingleTask(taskKey);
+      }
+      this.applyTaskSelectionToDom();
       this.openFileAt(task.path, task.lineNumber);
     });
 
@@ -3502,11 +3617,76 @@ class TasksDashboardView extends ItemView {
     this.filterPanel.open();
   }
 
+  destroyProjectBoard() {
+    if (this.projectBoardChild) {
+      try {
+        this.removeChild(this.projectBoardChild);
+      } catch {
+        // 忽略卸载子组件错误
+      }
+      this.projectBoardChild = null;
+    }
+  }
+
+  async toggleProjectBoard() {
+    const next = !this.projectBoardOpen;
+    if (next) {
+      try {
+        await this.plugin.syncProjectBoardBase(true);
+      } catch (err) {
+        new Notice(
+          `同步项目看板 Base 失败：${
+            err && err.message ? err.message : String(err)
+          }`
+        );
+      }
+    }
+    if (!this.bodyEl) return;
+    this.projectBoardOpen = next;
+    if (next) this.closeContextMenu();
+    this.renderBody();
+  }
+
+  renderProjectBoard(parent) {
+    const container = parent.createDiv({ cls: "td-project-board" });
+    const basePath = this.plugin.getProjectBoardBasePath();
+    const file = this.app.vault.getAbstractFileByPath(basePath);
+    if (!(file instanceof TFile)) {
+      container.createDiv({
+        cls: "td-empty td-empty-inline",
+        text: `未找到项目看板 Base 文件：${basePath}`,
+      });
+      return;
+    }
+    const child = new MarkdownRenderChild(container);
+    this.projectBoardChild = child;
+    this.addChild(child);
+    Promise.resolve(
+      MarkdownRenderer.render(
+        this.app,
+        `![[${basePath}]]`,
+        container,
+        basePath,
+        child
+      )
+    ).catch((err) => {
+      if (!container.isConnected) return;
+      container.empty();
+      container.createDiv({
+        cls: "td-error",
+        text: `渲染项目看板失败：${
+          err && err.message ? err.message : String(err)
+        }`,
+      });
+    });
+  }
+
   applyProjectFilters() {
     if (this.plugin.getActiveProjectFilters() === undefined) {
       this.plugin.ensureFilterTabs();
     }
     Promise.resolve(this.plugin.saveSettings()).catch(() => {});
+    Promise.resolve(this.plugin.syncProjectBoardBase()).catch(() => {});
     this.renderBody();
   }
 
@@ -3523,6 +3703,77 @@ class TasksDashboardView extends ItemView {
     popover.open();
   }
 
+  clearTaskSelection() {
+    this.selectedTaskKeys.clear();
+    this.selectionAnchorKey = null;
+  }
+
+  selectSingleTask(key) {
+    this.selectedTaskKeys.clear();
+    this.selectedTaskKeys.add(key);
+    this.selectionAnchorKey = key;
+  }
+
+  getRenderedTaskOrder() {
+    if (!this.bodyEl) return [];
+    const keys = [];
+    this.bodyEl.querySelectorAll(".td-task[data-task-key]").forEach((el) => {
+      const key = el.getAttribute("data-task-key");
+      if (key) keys.push(key);
+    });
+    return keys;
+  }
+
+  applyTaskSelectionToDom() {
+    if (!this.bodyEl) return;
+    this.bodyEl.querySelectorAll(".td-task[data-task-key]").forEach((el) => {
+      const key = el.getAttribute("data-task-key");
+      el.classList.toggle("is-selected", this.selectedTaskKeys.has(key));
+    });
+  }
+
+  toggleTaskSelection(key) {
+    if (this.selectedTaskKeys.has(key)) {
+      this.selectedTaskKeys.delete(key);
+    } else {
+      this.selectedTaskKeys.add(key);
+    }
+    this.selectionAnchorKey = key;
+  }
+
+  selectTaskRange(targetKey, additive) {
+    const order = this.getRenderedTaskOrder();
+    const targetIndex = order.indexOf(targetKey);
+    if (targetIndex < 0) return;
+    const anchorIndex = this.selectionAnchorKey
+      ? order.indexOf(this.selectionAnchorKey)
+      : -1;
+    if (anchorIndex < 0) {
+      if (!additive) this.selectedTaskKeys.clear();
+      this.selectedTaskKeys.add(targetKey);
+      this.selectionAnchorKey = targetKey;
+      return;
+    }
+    const start = Math.min(anchorIndex, targetIndex);
+    const end = Math.max(anchorIndex, targetIndex);
+    if (!additive) this.selectedTaskKeys.clear();
+    for (let i = start; i <= end; i++) {
+      this.selectedTaskKeys.add(order[i]);
+    }
+  }
+
+  pruneTaskSelection() {
+    for (const key of [...this.selectedTaskKeys]) {
+      if (!this.taskByKey.has(key)) this.selectedTaskKeys.delete(key);
+    }
+    if (
+      this.selectionAnchorKey &&
+      !this.taskByKey.has(this.selectionAnchorKey)
+    ) {
+      this.selectionAnchorKey = null;
+    }
+  }
+
   async applyTaskPatch(task, patch) {
     this.closeContextMenu();
     try {
@@ -3534,8 +3785,51 @@ class TasksDashboardView extends ItemView {
     }
   }
 
-  async openContextMenu(task, ev) {
+  async applyTaskPatchToTasks(tasks, patch) {
     this.closeContextMenu();
+    if (!tasks || !tasks.length) return;
+    let success = 0;
+    let firstError = null;
+    for (const task of tasks) {
+      try {
+        await this.plugin.updateTask(task, patch);
+        success++;
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+    }
+    const failed = tasks.length - success;
+    if (failed > 0) {
+      new Notice(
+        `已修改 ${success} 个任务，${failed} 个失败：${
+          firstError && firstError.message
+            ? firstError.message
+            : String(firstError)
+        }`
+      );
+    } else {
+      new Notice(`已修改 ${success} 个任务`);
+    }
+    this.plugin.refreshViews();
+  }
+
+  applyPatchToTargets(tasks, patch) {
+    if (tasks.length === 1) {
+      return this.applyTaskPatch(tasks[0], patch);
+    }
+    return this.applyTaskPatchToTasks(tasks, patch);
+  }
+
+  async openContextMenu(taskOrTasks, ev) {
+    this.closeContextMenu();
+    const isBatch = Array.isArray(taskOrTasks);
+    const tasks = isBatch
+      ? taskOrTasks.filter(Boolean)
+      : taskOrTasks
+      ? [taskOrTasks]
+      : [];
+    if (!tasks.length) return;
+    const task = tasks[0];
     const requestSeq = ++this.ctxMenuSeq;
     const configuredStatuses = await this.plugin.getStatusOptions();
     if (requestSeq !== this.ctxMenuSeq) return;
@@ -3546,14 +3840,25 @@ class TasksDashboardView extends ItemView {
     menu.addEventListener("contextmenu", (e) => e.preventDefault());
 
     const head = menu.createDiv({ cls: "td-ctx-head" });
-    head.createDiv({
-      cls: "td-ctx-title",
-      text: task.description || "(无描述)",
-    });
-    head.createDiv({
-      cls: "td-ctx-sub",
-      text: `${basename(task.path)} · 第 ${task.lineNumber + 1} 行`,
-    });
+    if (isBatch) {
+      head.createDiv({
+        cls: "td-ctx-title",
+        text: `已选 ${tasks.length} 个任务`,
+      });
+      head.createDiv({
+        cls: "td-ctx-sub",
+        text: "批量修改所选任务的属性",
+      });
+    } else {
+      head.createDiv({
+        cls: "td-ctx-title",
+        text: task.description || "(无描述)",
+      });
+      head.createDiv({
+        cls: "td-ctx-sub",
+        text: `${basename(task.path)} · 第 ${task.lineNumber + 1} 行`,
+      });
+    }
 
     // 状态
     const statusSec = menu.createDiv({ cls: "td-ctx-section" });
@@ -3562,21 +3867,23 @@ class TasksDashboardView extends ItemView {
       cls: "td-ctx-grid td-ctx-status-grid",
     });
     const statusOptions = configuredStatuses.map((s) => ({ ...s }));
-    const currentSymbol = task.status ? task.status.symbol : " ";
-    if (!statusOptions.some((s) => s.symbol === currentSymbol)) {
-      const status = task.status || { symbol: currentSymbol, type: "TODO" };
+    for (const t of tasks) {
+      const sym = t.status ? t.status.symbol : " ";
+      if (statusOptions.some((s) => s.symbol === sym)) continue;
+      const status = t.status || { symbol: sym, type: "TODO" };
       statusOptions.unshift({
-        symbol: currentSymbol,
-        label: localizeStatusName(
-          status.name,
-          currentSymbol,
-          status.type
-        ),
+        symbol: sym,
+        label: localizeStatusName(status.name, sym, status.type),
         type: status.type || "TODO",
       });
     }
+    const currentSymbols = tasks.map((t) =>
+      t.status ? t.status.symbol : " "
+    );
+    const sameSymbol = currentSymbols.every((s) => s === currentSymbols[0]);
+    const currentSymbol = sameSymbol ? currentSymbols[0] : null;
     for (const opt of statusOptions) {
-      const active = currentSymbol === opt.symbol;
+      const active = currentSymbol !== null && currentSymbol === opt.symbol;
       const btn = statusGrid.createEl("button", {
         cls: "td-ctx-chip td-ctx-status-chip" + (active ? " is-active" : ""),
         attr: {
@@ -3601,7 +3908,7 @@ class TasksDashboardView extends ItemView {
           this.closeContextMenu();
           return;
         }
-        this.applyTaskPatch(task, {
+        this.applyPatchToTargets(tasks, {
           statusSymbol: opt.symbol,
           statusType: opt.type,
         });
@@ -3612,10 +3919,15 @@ class TasksDashboardView extends ItemView {
     const prioritySec = menu.createDiv({ cls: "td-ctx-section" });
     prioritySec.createDiv({ cls: "td-ctx-label", text: "优先级" });
     const priorityGrid = prioritySec.createDiv({ cls: "td-ctx-grid" });
-    const currentPriority =
-      task.priority && task.priority !== "3" ? task.priority : "3";
+    const currentPriorities = tasks.map((t) =>
+      t.priority && t.priority !== "3" ? t.priority : "3"
+    );
+    const samePriority = currentPriorities.every(
+      (p) => p === currentPriorities[0]
+    );
+    const currentPriority = samePriority ? currentPriorities[0] : null;
     for (const opt of PRIORITY_OPTIONS) {
-      const active = currentPriority === opt.value;
+      const active = currentPriority !== null && currentPriority === opt.value;
       const btn = priorityGrid.createEl("button", {
         cls: "td-ctx-chip" + (active ? " is-active" : ""),
         attr: { type: "button" },
@@ -3633,50 +3945,46 @@ class TasksDashboardView extends ItemView {
           return;
         }
         const p = opt.value === "3" ? null : opt.value;
-        this.applyTaskPatch(task, { priority: p });
+        this.applyPatchToTargets(tasks, { priority: p });
       });
     }
 
     // 截止时间
-    this.renderContextDateSection(
-      menu,
-      task,
-      "截止时间",
-      "due",
-      "📅",
-      formatDate(task.due)
-    );
+    this.renderContextDateSection(menu, tasks, "截止时间", "due", "📅");
 
     // 计划时间
     this.renderContextDateSection(
       menu,
-      task,
+      tasks,
       "计划时间",
       "scheduled",
-      "⏳",
-      formatDate(task.scheduled)
+      "⏳"
     );
 
-    // 删除任务
-    const deleteSec = menu.createDiv({
-      cls: "td-ctx-section td-ctx-delete-section",
-    });
-    const deleteBtn = deleteSec.createEl("button", {
-      cls: "td-ctx-danger",
-      attr: {
-        type: "button",
-        title: "删除该任务及其子任务和详情",
-      },
-    });
-    setIcon(deleteBtn, "trash-2");
-    deleteBtn.createSpan({ text: "删除任务（含子任务和详情）" });
-    deleteBtn.addEventListener("click", () => {
-      this.deleteTask(task);
-    });
+    // 删除任务（仅单个任务时提供）
+    if (!isBatch) {
+      const deleteSec = menu.createDiv({
+        cls: "td-ctx-section td-ctx-delete-section",
+      });
+      const deleteBtn = deleteSec.createEl("button", {
+        cls: "td-ctx-danger",
+        attr: {
+          type: "button",
+          title: "删除该任务及其子任务和详情",
+        },
+      });
+      setIcon(deleteBtn, "trash-2");
+      deleteBtn.createSpan({ text: "删除任务（含子任务和详情）" });
+      deleteBtn.addEventListener("click", () => {
+        this.deleteTask(task);
+      });
+    }
 
     menu.createDiv({
       cls: "td-ctx-hint",
-      text: "Esc 或点击空白处关闭",
+      text: isBatch
+        ? `已选 ${tasks.length} 个任务 · Esc 或点击空白处关闭`
+        : "Esc 或点击空白处关闭",
     });
 
     // 定位到鼠标附近，并保证不超出窗口
@@ -3710,7 +4018,7 @@ class TasksDashboardView extends ItemView {
     };
   }
 
-  renderContextDateSection(menu, task, title, field, symbol, currentValue) {
+  renderContextDateSection(menu, tasks, title, field, symbol) {
     const sec = menu.createDiv({ cls: "td-ctx-section" });
     sec.createDiv({
       cls: "td-ctx-label",
@@ -3722,10 +4030,15 @@ class TasksDashboardView extends ItemView {
       cls: "td-date-input",
       attr: { type: "date", "aria-label": title },
     });
-    input.value = currentValue || "";
+    const values = tasks.map((t) =>
+      formatDate(field === "due" ? t.due : t.scheduled)
+    );
+    const sameValue = values.every((v) => v === values[0]);
+    input.value = sameValue ? values[0] || "" : "";
+    if (!sameValue) input.title = "所选任务日期不一致";
     input.addEventListener("change", () => {
       const value = input.value || null;
-      this.applyTaskPatch(task, { [field]: value });
+      this.applyPatchToTargets(tasks, { [field]: value });
     });
 
     const todayBtn = row.createEl("button", {
@@ -3734,7 +4047,7 @@ class TasksDashboardView extends ItemView {
       attr: { type: "button" },
     });
     todayBtn.addEventListener("click", () =>
-      this.applyTaskPatch(task, { [field]: todayString() })
+      this.applyPatchToTargets(tasks, { [field]: todayString() })
     );
 
     const clearBtn = row.createEl("button", {
@@ -3743,7 +4056,7 @@ class TasksDashboardView extends ItemView {
       attr: { type: "button" },
     });
     clearBtn.addEventListener("click", () =>
-      this.applyTaskPatch(task, { [field]: null })
+      this.applyPatchToTargets(tasks, { [field]: null })
     );
   }
 
@@ -3882,6 +4195,7 @@ class ProjectFilterPanel {
     this.activeMenuCleanup = null;
     this.activeMenuEl = null;
     this.activeMenuTrigger = null;
+    this.obsidianMenuEl = null;
     this.applyTimer = null;
   }
 
@@ -3938,6 +4252,12 @@ class ProjectFilterPanel {
       if (this.activeMenuEl && this.activeMenuEl.contains(e.target)) {
         return;
       }
+      if (
+        this.obsidianMenuEl &&
+        this.obsidianMenuEl.contains(e.target)
+      ) {
+        return;
+      }
       this.close();
     };
     const onKeyDown = (e) => {
@@ -3946,6 +4266,12 @@ class ProjectFilterPanel {
         e.target &&
         e.target.classList &&
         e.target.classList.contains("td-filter-tab-input")
+      ) {
+        return;
+      }
+      if (
+        this.obsidianMenuEl &&
+        this.obsidianMenuEl.isConnected
       ) {
         return;
       }
@@ -4063,7 +4389,7 @@ class ProjectFilterPanel {
       const active = tab.id === activeId;
       const tabEl = this.tabsEl.createDiv({
         cls: "td-filter-tab" + (active ? " is-active" : ""),
-        attr: { title: "双击重命名" },
+        attr: { title: "双击重命名；右键复制" },
       });
       const labelEl = tabEl.createSpan({
         cls: "td-filter-tab-label",
@@ -4079,8 +4405,26 @@ class ProjectFilterPanel {
         }
         plugin.settings.activeProjectFilterTabId = tab.id;
         await plugin.saveSettings();
+        await plugin.syncProjectBoardBase().catch(() => {});
         this.view.renderBody();
         this.render();
+      });
+      tabEl.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const menu = new Menu();
+        menu.addItem((item) => {
+          item
+            .setTitle("复制")
+            .setIcon("copy")
+            .onClick(async () => {
+              await plugin.duplicateProjectFilterTab(tab.id);
+              this.view.renderBody();
+              this.render();
+            });
+        });
+        menu.showAtMouseEvent(e);
+        this.obsidianMenuEl = menu.dom || null;
       });
       const closeBtn = tabEl.createEl("button", {
         cls: "td-filter-tab-close",
@@ -4094,6 +4438,7 @@ class ProjectFilterPanel {
       closeBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
         await plugin.deleteProjectFilterTab(tab.id);
+        await plugin.syncProjectBoardBase().catch(() => {});
         this.view.renderBody();
         this.render();
       });
@@ -4110,6 +4455,7 @@ class ProjectFilterPanel {
     setIcon(addBtn, "plus");
     addBtn.addEventListener("click", async () => {
       await plugin.addProjectFilterTab();
+      await plugin.syncProjectBoardBase().catch(() => {});
       this.view.renderBody();
       this.render();
     });
@@ -4576,6 +4922,7 @@ class ProjectFilterPanel {
       this.applyTimer = null;
     }
     this.closeActiveMenu();
+    this.obsidianMenuEl = null;
     if (this.cleanup) {
       this.cleanup();
       this.cleanup = null;
@@ -5363,6 +5710,7 @@ class CustomListPopover {
 
   close() {
     this.closeActiveMenu();
+    this.obsidianMenuEl = null;
     if (this.cleanup) {
       this.cleanup();
       this.cleanup = null;
@@ -5723,6 +6071,22 @@ class TasksDashboardSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
+
+    new Setting(containerEl)
+      .setName("项目看板 Base 文件")
+      .setDesc(
+        "项目看板使用的 .base 文件路径。留空时不会复用已有 Base 文件，首次打开看板会在仓库根目录创建「项目看板.base」（重名自动加后缀），并把生成的路径写回此处；插件会把项目筛选器的结果写入该文件的 filters，并移除各视图内旧的 filters。"
+      )
+      .addText((text) => {
+        text.inputEl.addClass("td-setting-input");
+        text
+          .setPlaceholder("例如 0-Task/Project看板.base")
+          .setValue(this.plugin.settings.projectBoardBasePath || "")
+          .onChange(async (value) => {
+            this.plugin.settings.projectBoardBasePath = value;
+            await this.plugin.saveSettings();
+          });
+      });
   }
 }
 
@@ -5743,6 +6107,7 @@ module.exports = class TasksDashboardPlugin extends Plugin {
         timelineRowHeight: 36,
         timelineColorBy: "project",
         panesSwapped: false,
+        projectBoardBasePath: "",
         customLists: [],
         projectFilters: createDefaultProjectFilters(),
       },
@@ -5911,6 +6276,39 @@ module.exports = class TasksDashboardPlugin extends Plugin {
     const trimmed = String(name || "").trim();
     if (trimmed) tab.name = trimmed;
     await this.saveSettings();
+  }
+
+  async duplicateProjectFilterTab(id) {
+    const tabs = this.settings.projectFilterTabs || [];
+    const source = tabs.find((t) => t.id === id);
+    if (!source) return null;
+    const baseName = String(source.name || "未命名").trim() || "未命名";
+    let name = `${baseName} 副本`;
+    let index = 2;
+    while (tabs.some((t) => t.name === name)) {
+      name = `${baseName} 副本 ${index}`;
+      index++;
+    }
+    let filters;
+    try {
+      filters = JSON.parse(JSON.stringify(source.filters));
+    } catch {
+      filters = createEmptyFilterTree();
+    }
+    if (!filters || typeof filters !== "object" || filters.type !== "group") {
+      filters = createEmptyFilterTree();
+    }
+    const clone = {
+      id: createFilterTabId(),
+      name,
+      filters,
+    };
+    tabs.push(clone);
+    this.settings.projectFilterTabs = tabs;
+    this.settings.activeProjectFilterTabId = clone.id;
+    await this.saveSettings();
+    await this.syncProjectBoardBase().catch(() => {});
+    return clone;
   }
 
   async deleteProjectFilterTab(id) {
@@ -6174,6 +6572,146 @@ module.exports = class TasksDashboardPlugin extends Plugin {
       const result = evaluateFileFilterNode(props, filters);
       return result === null ? true : result;
     });
+  }
+
+  getProjectBoardBasePath() {
+    const configured = (this.settings.projectBoardBasePath || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "");
+    if (configured) return configured;
+    return DEFAULT_PROJECT_BOARD_BASE;
+  }
+
+  getAvailableProjectBoardBasePath() {
+    const exists = (path) =>
+      !!this.app.vault.getAbstractFileByPath(path);
+    const dot = DEFAULT_PROJECT_BOARD_BASE.lastIndexOf(".");
+    const stem = DEFAULT_PROJECT_BOARD_BASE.slice(0, dot);
+    const ext = DEFAULT_PROJECT_BOARD_BASE.slice(dot);
+    let candidate = DEFAULT_PROJECT_BOARD_BASE;
+    let index = 1;
+    while (exists(candidate)) {
+      candidate = `${stem} ${index}${ext}`;
+      index++;
+    }
+    return candidate;
+  }
+
+  buildProjectBoardFilters(projectFiles) {
+    const paths = projectFiles
+      .map((f) => (typeof f === "string" ? f : f.path))
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, "zh"));
+    if (!paths.length) {
+      return {
+        and: ['file.path == "__tasks_dashboard_no_project_files__"'],
+      };
+    }
+    return {
+      or: paths.map((p) => {
+        const escaped = p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        return `file.path == "${escaped}"`;
+      }),
+    };
+  }
+
+  async syncProjectBoardBase(forceCreate = false) {
+    const run = () => this._syncProjectBoardBaseNow(forceCreate);
+    const prev = this._projectBoardSync || Promise.resolve();
+    const next = prev.catch(() => {}).then(run);
+    this._projectBoardSync = next;
+    return next;
+  }
+
+  async _syncProjectBoardBaseNow(forceCreate = false) {
+    const configured = (this.settings.projectBoardBasePath || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "");
+    let path = configured;
+    if (!path) {
+      if (!forceCreate) return null;
+      path = this.getAvailableProjectBoardBasePath();
+    }
+    const desiredFilters = this.buildProjectBoardFilters(
+      this.getProjectFiles()
+    );
+    let file = configured
+      ? this.app.vault.getAbstractFileByPath(path)
+      : null;
+    if (!file) {
+      if (!forceCreate) return null;
+      const content = stringifyYaml({
+        filters: desiredFilters,
+        views: [
+          {
+            type: "table",
+            name: "项目看板",
+            order: ["file.name"],
+          },
+        ],
+      });
+      const dir = dirname(path);
+      if (dir) {
+        const folder = this.app.vault.getAbstractFileByPath(dir);
+        if (!folder) {
+          try {
+            await this.app.vault.createFolder(dir);
+          } catch {
+            // 目录已存在或无法创建，后面 create 会给出明确错误
+          }
+        }
+      }
+      file = await this.app.vault.create(path, content);
+      if (!configured) {
+        this.settings.projectBoardBasePath = path;
+        await this.saveSettings();
+      }
+      return file.path;
+    }
+    if (!(file instanceof TFile)) return null;
+    let changed = false;
+    await this.app.vault.process(file, (data) => {
+      let parsed;
+      try {
+        parsed = parseYaml(data);
+      } catch (err) {
+        throw new Error(
+          `Base 文件 YAML 解析失败：${
+            err && err.message ? err.message : String(err)
+          }`
+        );
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        parsed = {};
+      }
+      if (!Array.isArray(parsed.views) || !parsed.views.length) {
+        parsed.views = [
+          { type: "table", name: "项目看板", order: ["file.name"] },
+        ];
+        changed = true;
+      }
+      for (const view of parsed.views) {
+        if (
+          view &&
+          typeof view === "object" &&
+          Object.prototype.hasOwnProperty.call(view, "filters")
+        ) {
+          delete view.filters;
+          changed = true;
+        }
+      }
+      if (
+        JSON.stringify(parsed.filters) !== JSON.stringify(desiredFilters)
+      ) {
+        parsed.filters = desiredFilters;
+        changed = true;
+      }
+      if (!changed) return data;
+      return stringifyYaml(parsed);
+    });
+    return changed ? path : null;
   }
 
   buildViewQuery() {
